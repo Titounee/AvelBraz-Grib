@@ -126,7 +126,7 @@ function cropSingleGrib2Message(
       return msg;
     }
 
-    // Only crop if we can unpack Section 7 (Template 5.0)
+    // Only crop if we can unpack Section 7 (Templates 5.0, 5.2, 5.3)
     const sec5 = msg.subarray(sec5Info.offset, sec5Info.offset + sec5Info.len);
     const sec6 = sec6Info ? msg.subarray(sec6Info.offset, sec6Info.offset + sec6Info.len) : null;
     const sec7 = msg.subarray(sec7Info.offset, sec7Info.offset + sec7Info.len);
@@ -142,30 +142,15 @@ function cropSingleGrib2Message(
       ? Math.min(Nj - 1, Math.ceil((La1 - latMin) / Dj))
       : Math.min(Nj - 1, Math.ceil((latMax - La1) / Dj));
 
-    // Handle column indices across [0..360) or [-180..180]
-    const reqLo1 = Lo1 >= 0 && Lo1 <= 360 && lonMin < 0 ? lonMin + 360 : lonMin;
-    const reqLo2 = Lo1 >= 0 && Lo1 <= 360 && lonMax < 0 ? lonMax + 360 : lonMax;
-
+    // Colonnes rangées d'ouest en est à partir du bord ouest demandé
+    // (indispensable quand la zone franchit la couture 0°/360° de la grille)
+    const span360 = lonMax - lonMin;
+    const fromWest = (i: number) => ((((Lo1 + i * Di - lonMin + Di / 2) % 360) + 360) % 360);
     const colIndices: number[] = [];
     for (let i = 0; i < Ni; i++) {
-      let lon = Lo1 + i * Di;
-      let lon180 = lon;
-      while (lon180 > 180) lon180 -= 360;
-      while (lon180 < -180) lon180 += 360;
-
-      let lon360 = lon;
-      while (lon360 >= 360) lon360 -= 360;
-      while (lon360 < 0) lon360 += 360;
-
-      if (
-        (lon180 >= lonMin - Di * 0.5 && lon180 <= lonMax + Di * 0.5) ||
-        (lon360 >= lonMin - Di * 0.5 && lon360 <= lonMax + Di * 0.5) ||
-        (lon180 + 360 >= lonMin - Di * 0.5 && lon180 + 360 <= lonMax + Di * 0.5) ||
-        (lon180 - 360 >= lonMin - Di * 0.5 && lon180 - 360 <= lonMax + Di * 0.5)
-      ) {
-        colIndices.push(i);
-      }
+      if (fromWest(i) <= span360 + Di) colIndices.push(i);
     }
+    colIndices.sort((x, y) => fromWest(x) - fromWest(y));
 
     if (colIndices.length < 2 || jMin >= jMax) {
       return msg;
@@ -201,8 +186,8 @@ function cropSingleGrib2Message(
     const newLa2 = isNorthToSouth ? La1 - jMax * Dj : La1 + jMax * Dj;
     let newLo1 = Lo1 + colIndices[0] * Di;
     let newLo2 = Lo1 + colIndices[colIndices.length - 1] * Di;
-    while (newLo1 > 180) newLo1 -= 360;
-    while (newLo2 > 180) newLo2 -= 360;
+    newLo1 = ((newLo1 % 360) + 360) % 360; // GRIB2 : 0 à 360° Est
+    newLo2 = ((newLo2 % 360) + 360) % 360;
 
     // Build updated Section 3
     const newSec3 = Buffer.from(sec3);

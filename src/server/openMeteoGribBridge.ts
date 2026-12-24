@@ -47,17 +47,47 @@ async function fetchJsonWithBackoff(url: string, label: string): Promise<any> {
   throw err;
 }
 
-function buildBboxGrid(bbox: BoundingBox, resolutionDeg: number, maxPerAxis: number = 5) {
+const MAX_POINTS = 400; // ménage le quota gratuit d'Open-Meteo
+const BATCH = 100; // évite les URL trop longues
+
+async function fetchGridPoints(
+  endpoint: string,
+  params: URLSearchParams,
+  lats: number[],
+  lons: number[],
+  label: string
+): Promise<any[]> {
+  const points: any[] = [];
+  for (let k = 0; k < lats.length; k += BATCH) {
+    params.set('latitude', lats.slice(k, k + BATCH).join(','));
+    params.set('longitude', lons.slice(k, k + BATCH).join(','));
+    const json = await fetchJsonWithBackoff(`${endpoint}?${params.toString()}`, label);
+    points.push(...(Array.isArray(json) ? json : [json]));
+  }
+  if (points.length !== lats.length) {
+    const err: any = new Error(`Grille incomplète reçue pour ${label} (${points.length}/${lats.length} points)`);
+    err.statusCode = 502;
+    throw err;
+  }
+  return points;
+}
+
+function buildBboxGrid(bbox: BoundingBox, resolutionDeg: number) {
   const latMin = Math.min(bbox.latMin, bbox.latMax);
   const latMax = Math.max(bbox.latMin, bbox.latMax);
   const lonMin = Math.min(bbox.lonMin, bbox.lonMax);
   const lonMax = Math.max(bbox.lonMin, bbox.lonMax);
 
-  const rawNi = Math.max(3, Math.round((lonMax - lonMin) / Math.max(0.01, resolutionDeg)) + 1);
-  const rawNj = Math.max(3, Math.round((latMax - latMin) / Math.max(0.01, resolutionDeg)) + 1);
-
-  const ni = Math.min(maxPerAxis, rawNi);
-  const nj = Math.min(maxPerAxis, rawNj);
+  // Pas de la résolution demandée, élargi si besoin pour rester sous MAX_POINTS
+  let step = Math.max(0.01, resolutionDeg);
+  let ni = 0;
+  let nj = 0;
+  for (;;) {
+    ni = Math.max(3, Math.ceil((lonMax - lonMin) / step) + 1);
+    nj = Math.max(3, Math.ceil((latMax - latMin) / step) + 1);
+    if (ni * nj <= MAX_POINTS) break;
+    step *= 1.05;
+  }
 
   const lats: number[] = [];
   const lons: number[] = [];
@@ -103,7 +133,7 @@ export async function fetchAtmosphericGridAsGrib2(opts: {
   endpoint?: string;
   openMeteoModel?: string;
 }): Promise<Buffer> {
-  const grid = buildBboxGrid(opts.bbox, opts.resolutionDeg, 5);
+  const grid = buildBboxGrid(opts.bbox, opts.resolutionDeg);
   const flags = parseVariableFlags(opts.requestedVariables);
   if (!flags.wantWind && !flags.wantMSL && !flags.wantGust && !flags.wantTemp && !flags.wantRh && !flags.wantRain && !flags.wantCloud) {
     flags.wantWind = true;
@@ -133,8 +163,7 @@ export async function fetchAtmosphericGridAsGrib2(opts: {
     params.set('models', opts.openMeteoModel);
   }
 
-  const rawJson = await fetchJsonWithBackoff(`${baseEndpoint}?${params.toString()}`, opts.modelId);
-  const pointsData: any[] = Array.isArray(rawJson) ? rawJson : [rawJson];
+  const pointsData = await fetchGridPoints(baseEndpoint, params, grid.lats, grid.lons, opts.modelId);
   if (pointsData.length === 0 || !pointsData[0]?.hourly?.time) {
     const err: any = new Error(`Données horaires vides reçues pour ${opts.modelId}`);
     err.statusCode = 502;
@@ -376,7 +405,7 @@ export async function fetchMarineGridAsGrib2(opts: {
   requestedVariables?: string[];
   centerId?: number;
 }): Promise<Buffer> {
-  const grid = buildBboxGrid(opts.bbox, 0.2, 4);
+  const grid = buildBboxGrid(opts.bbox, 0.2);
   const flags = parseVariableFlags(opts.requestedVariables, false);
   const days = Math.min(8, Math.max(1, Math.ceil(opts.timeFrameDays || 2)));
 
@@ -399,11 +428,13 @@ export async function fetchMarineGridAsGrib2(opts: {
     forecast_days: String(days),
   });
 
-  const rawJson = await fetchJsonWithBackoff(
-    `https://marine-api.open-meteo.com/v1/marine?${params.toString()}`,
+  const pointsData = await fetchGridPoints(
+    'https://marine-api.open-meteo.com/v1/marine',
+    params,
+    grid.lats,
+    grid.lons,
     opts.modelId
   );
-  const pointsData: any[] = Array.isArray(rawJson) ? rawJson : [rawJson];
   if (pointsData.length === 0 || !pointsData[0]?.hourly?.time) {
     const err: any = new Error(`Données océaniques vides reçues pour ${opts.modelId}`);
     err.statusCode = 502;

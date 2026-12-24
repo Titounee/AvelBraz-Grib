@@ -106,8 +106,9 @@ export function encodeGrib2Message(params: Grib2EncodeParams): Buffer {
 
   const la1 = scanNorthToSouth ? latMax : latMin;
   const la2 = scanNorthToSouth ? latMin : latMax;
-  const lo1 = lonMin;
-  const lo2 = lonMax;
+  // GRIB2 : longitudes exprimées de 0 à 360° Est
+  const lo1 = ((lonMin % 360) + 360) % 360;
+  const lo2 = ((lonMax % 360) + 360) % 360;
   const di = ni > 1 ? Math.abs(lonMax - lonMin) / (ni - 1) : 0.25;
   const dj = nj > 1 ? Math.abs(latMax - latMin) / (nj - 1) : 0.25;
 
@@ -217,7 +218,7 @@ export function unpackSimplePackingData(
 ): Float32Array | null {
   try {
     const tmpl = sec5.readUInt16BE(9);
-    if (tmpl !== 0) return null;
+    if (tmpl !== 0 && tmpl !== 2 && tmpl !== 3) return null;
 
     const numPacked = sec5.readUInt32BE(5);
     const refVal = sec5.readFloatBE(11);
@@ -247,6 +248,18 @@ export function unpackSimplePackingData(
       return val >>> 0;
     };
 
+    // Templates 5.2 / 5.3 (compression complexe, utilisée par le GFS de la NOAA)
+    if (tmpl !== 0) {
+      const packed = unpackComplex(sec5, dataPayload, tmpl);
+      if (!packed) return null;
+      let k = 0;
+      for (let i = 0; i < totalGridPoints; i++) {
+        const present = !hasBitmap || ((sec6![6 + (i >> 3)] >> (7 - (i & 7))) & 1) === 1;
+        out[i] = present ? (refVal + packed[k++] * scale2) * scale10 : NaN;
+      }
+      return out;
+    }
+
     if (!hasBitmap) {
       const count = Math.min(totalGridPoints, numPacked);
       for (let i = 0; i < count; i++) {
@@ -273,4 +286,62 @@ export function unpackSimplePackingData(
   } catch {
     return null;
   }
+}
+
+/** Entiers de la Section 7 pour les templates 5.2 et 5.3 (sans valeurs manquantes intégrées). */
+function unpackComplex(sec5: Buffer, data: Buffer, tmpl: number): Float64Array | null {
+  if (sec5.readUInt8(22) !== 0) return null;
+  const numPacked = sec5.readUInt32BE(5);
+  const refBits = sec5.readUInt8(19);
+  const numGroups = sec5.readUInt32BE(31);
+  const widthRef = sec5.readUInt8(35);
+  const widthBits = sec5.readUInt8(36);
+  const lengthRef = sec5.readUInt32BE(37);
+  const lengthInc = sec5.readUInt8(41);
+  const lastLength = sec5.readUInt32BE(42);
+  const lengthBits = sec5.readUInt8(46);
+  const order = tmpl === 3 ? sec5.readUInt8(47) : 0;
+  const extraBytes = tmpl === 3 ? sec5.readUInt8(48) : 0;
+  if (order > 2) return null;
+
+  let pos = 0; // position en bits
+  const read = (n: number): number => {
+    let v = 0;
+    for (let b = 0; b < n; b++, pos++) v = v * 2 + ((data[pos >> 3] >> (7 - (pos & 7))) & 1);
+    return v;
+  };
+  const align = () => { pos = Math.ceil(pos / 8) * 8; };
+  const signed = (): number => {
+    if (extraBytes === 0) return 0;
+    const negative = read(1) === 1;
+    const v = read(extraBytes * 8 - 1);
+    return negative ? -v : v;
+  };
+
+  const first: number[] = [];
+  for (let i = 0; i < order; i++) first.push(signed());
+  const minDiff = order > 0 ? signed() : 0;
+
+  const refs = Array.from({ length: numGroups }, () => read(refBits));
+  align();
+  const widths = Array.from({ length: numGroups }, () => widthRef + read(widthBits));
+  align();
+  const lengths = Array.from({ length: numGroups }, () => lengthRef + lengthInc * read(lengthBits));
+  lengths[numGroups - 1] = lastLength;
+  align();
+
+  const out = new Float64Array(numPacked);
+  let k = 0;
+  for (let g = 0; g < numGroups; g++) {
+    for (let i = 0; i < lengths[g]; i++) out[k++] = refs[g] + read(widths[g]);
+  }
+  if (k !== numPacked) return null;
+
+  if (order > 0) {
+    for (let i = 0; i < order; i++) out[i] = first[i];
+    for (let i = order; i < numPacked; i++) {
+      out[i] += minDiff + (order === 1 ? out[i - 1] : 2 * out[i - 1] - out[i - 2]);
+    }
+  }
+  return out;
 }
